@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -84,6 +85,10 @@ func TestSelfUpdateAtRestauraTrasTresIntentosFallidos(t *testing.T) {
 
 	if !strings.Contains(logs.String(), "restaurada la anterior") {
 		t.Errorf("log sin restauración: %s", logs.String())
+	}
+
+	if status := readUpdateStatus(dir); status.Outcome != "rolled_back" {
+		t.Errorf("status = %+v, quería rolled_back", status)
 	}
 }
 
@@ -188,5 +193,24 @@ func TestCommitUpdateLimpiaElRespaldoYElContador(t *testing.T) {
 
 	if got := readFile(t, exe); got != "nuevo" {
 		t.Errorf("ejecutable = %q, quería nuevo", got)
+	}
+}
+
+func TestSelfUpdateAtMarcaUpToDate(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "vetter-agent.exe")
+	writeFile(t, exe, "v1")
+
+	load := func(context.Context, *http.Client) (update.Release, error) {
+		return update.Release{Version: version}, nil
+	}
+
+	selfUpdateAt(context.Background(), dir, exe, slog.New(slog.NewTextHandler(io.Discard, nil)), load)
+
+	status := readUpdateStatus(dir)
+	if status.Outcome != "up_to_date" || status.Target != version {
+		t.Errorf("status = %+v", status)
 	}
 }

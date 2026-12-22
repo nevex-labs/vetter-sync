@@ -20,9 +20,10 @@ import (
 
 // fakeWorker graba los lotes y responde según status.
 type fakeWorker struct {
-	mu      sync.Mutex
-	batches []Batch
-	status  func(Batch) int
+	mu       sync.Mutex
+	batches  []Batch
+	status   func(Batch) int
+	rejected int
 }
 
 func (f *fakeWorker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -45,7 +46,12 @@ func (f *fakeWorker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(code)
 
 	if code == http.StatusOK {
-		_ = json.NewEncoder(w).Encode(Response{Received: len(batch.Rows), Changed: len(batch.Rows)})
+		_ = json.NewEncoder(w).Encode(Response{
+			Received:    len(batch.Rows),
+			Changed:     len(batch.Rows),
+			Rejected:    f.rejected,
+			RunRecorded: batch.Run != nil,
+		})
 	}
 }
 
@@ -566,5 +572,174 @@ func TestCollectDuplicatesKeepBoth(t *testing.T) {
 
 	if report.Duplicates != 1 || report.Missing != 1 {
 		t.Errorf("reporte = %+v", report)
+	}
+}
+
+func TestRunReportViajaSoloEnElHeartbeat(t *testing.T) {
+	t.Parallel()
+
+	fx := newFixture(t)
+	report := &RunReport{
+		StartedAt: "2026-12-22T15:00:00Z",
+		Revision:  "abc1234",
+		Update:    &UpdateState{Outcome: "up_to_date", Target: "0.3.8"},
+		Gap:       &GapState{Runs: 2, Stage: "endpoint"},
+	}
+	fx.runner.Report = report
+
+	if _, err := fx.runner.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	batches := fx.worker.take()
+	if len(batches) < 2 {
+		t.Fatalf("lotes = %d, quería al menos 2", len(batches))
+	}
+
+	for _, batch := range batches[:len(batches)-1] {
+		if batch.Run != nil {
+			t.Errorf("un lote intermedio llevó run: %+v", batch.Run)
+		}
+	}
+
+	last := batches[len(batches)-1]
+	if last.Run == nil {
+		t.Fatal("el heartbeat no llevó run")
+	}
+
+	if last.Run.Revision != "abc1234" || last.Run.Result != "partial" {
+		t.Errorf("run = %+v", last.Run)
+	}
+
+	if last.Run.Rows.Sent != 3 || last.Run.Rows.Confirmed != 3 || last.Run.Rows.Changed != 3 {
+		t.Errorf("filas del run = %+v", last.Run.Rows)
+	}
+
+	if !report.Delivered {
+		t.Error("el heartbeat exitoso tiene que marcar deliverado")
+	}
+}
+
+func TestRunReportSinHeartbeatNoSeEntrega(t *testing.T) {
+	t.Parallel()
+
+	fx := newFixture(t)
+	fx.worker.status = func(Batch) int { return http.StatusInternalServerError }
+	report := &RunReport{StartedAt: "2026-12-22T15:00:00Z"}
+	fx.runner.Report = report
+
+	if _, err := fx.runner.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	if report.Delivered {
+		t.Error("sin heartbeat exitoso no puede quedar deliverado")
+	}
+
+	if report.Outbox == 0 {
+		t.Error("el run tiene que reportar el outbox")
+	}
+}
+
+func TestRunReportPartialCon400YFilasRechazadas(t *testing.T) {
+	t.Parallel()
+
+	fx := newFixture(t)
+	fx.worker.status = func(b Batch) int {
+		if len(b.Rows) > 0 && b.Rows[0].Tabla == "CLIENTES" {
+			return http.StatusBadRequest
+		}
+
+		return http.StatusOK
+	}
+
+	report := &RunReport{StartedAt: "2026-12-22T15:00:00Z"}
+	fx.runner.Report = report
+
+	summary, err := fx.runner.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	joined := strings.Join(summary.Errors, ";")
+	if !strings.Contains(joined, "400") {
+		t.Errorf("errores = %v, quería el 400", summary.Errors)
+	}
+
+	if report.Result != "partial" || !strings.Contains(report.Error, "400") {
+		t.Errorf("run = %+v", report)
+	}
+}
+
+func TestRunReportPartialConRejected(t *testing.T) {
+	t.Parallel()
+
+	fx := newFixture(t)
+	fx.worker.rejected = 1
+
+	report := &RunReport{StartedAt: "2026-12-22T15:00:00Z"}
+	fx.runner.Report = report
+
+	summary, err := fx.runner.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if report.Result != "partial" || report.Rows.Rejected != 2 {
+		t.Errorf("run = %+v", report)
+	}
+
+	if !strings.Contains(strings.Join(summary.Errors, ";"), "rechazada") {
+		t.Errorf("errores = %v", summary.Errors)
+	}
+}
+
+func TestLoadSnapshotCorruptoEsErrSnapshot(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "snapshot.json")
+	if err := os.WriteFile(path, []byte("no es json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := LoadSnapshot(path); !errors.Is(err, ErrSnapshot) {
+		t.Errorf("err = %v, quería ErrSnapshot", err)
+	}
+}
+
+func TestOutboxConRejectedDaPartial(t *testing.T) {
+	t.Parallel()
+
+	fx := newFixture(t)
+	fx.worker.status = func(Batch) int { return http.StatusInternalServerError }
+
+	if _, err := fx.runner.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	if OutboxSize(fx.runner.Config.CopyDir) == 0 {
+		t.Fatal("la primera corrida tiene que dejar outbox")
+	}
+
+	fx.worker.take()
+	fx.worker.status = nil
+	fx.worker.rejected = 1
+
+	report := &RunReport{StartedAt: "2026-12-22T15:00:00Z"}
+
+	fx.runner.Report = report
+
+	summary, err := fx.runner.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if report.Result != "partial" || report.Rows.Rejected == 0 {
+		t.Errorf("run = %+v", report)
+	}
+
+	joined := strings.Join(summary.Errors, ";")
+	if !strings.Contains(joined, "outbox") || !strings.Contains(joined, "rechazada") {
+		t.Errorf("errores = %v", summary.Errors)
 	}
 }

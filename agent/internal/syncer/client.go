@@ -41,20 +41,22 @@ type Row struct {
 
 // Batch es el body del POST. Un lote sin filas es el heartbeat.
 type Batch struct {
-	Rows         []Row  `json:"rows"`
-	AgentError   string `json:"agent_error,omitempty"`
-	AgentVersion string `json:"agent_version,omitempty"`
+	Rows         []Row      `json:"rows"`
+	AgentError   string     `json:"agent_error,omitempty"`
+	AgentVersion string     `json:"agent_version,omitempty"`
+	Run          *RunReport `json:"run,omitempty"`
 }
 
 // Response son los conteos que devuelve el Worker.
 type Response struct {
-	Received   int `json:"received"`
-	Unchanged  int `json:"unchanged"`
-	Changed    int `json:"changed"`
-	Duplicated int `json:"duplicated"`
-	Applied    int `json:"applied"`
-	Ambiguous  int `json:"ambiguous"`
-	Rejected   int `json:"rejected"`
+	Received    int  `json:"received"`
+	Unchanged   int  `json:"unchanged"`
+	Changed     int  `json:"changed"`
+	Duplicated  int  `json:"duplicated"`
+	Applied     int  `json:"applied"`
+	Ambiguous   int  `json:"ambiguous"`
+	Rejected    int  `json:"rejected"`
+	RunRecorded bool `json:"run_recorded,omitempty"`
 }
 
 // Client habla con /api/sync/vetter.

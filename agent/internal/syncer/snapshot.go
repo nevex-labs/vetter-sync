@@ -9,6 +9,9 @@ import (
 	"path/filepath"
 )
 
+// ErrSnapshot marca un snapshot ilegible o corrupto.
+var ErrSnapshot = errors.New("snapshot ilegible")
+
 // FileStamp es lo que se compara para saltear una tabla que no cambió.
 type FileStamp struct {
 	Size  int64 `json:"size"`
@@ -44,11 +47,11 @@ func LoadSnapshot(path string) (Snapshot, error) {
 	}
 
 	if err != nil {
-		return snap, fmt.Errorf("leer snapshot %s: %w", path, err)
+		return snap, fmt.Errorf("%w: leer %s: %w", ErrSnapshot, path, err)
 	}
 
 	if err := json.Unmarshal(data, &snap); err != nil {
-		return snap, fmt.Errorf("snapshot %s: %w", path, err)
+		return snap, fmt.Errorf("%w: %s: %w", ErrSnapshot, path, err)
 	}
 
 	if snap.Rows == nil {

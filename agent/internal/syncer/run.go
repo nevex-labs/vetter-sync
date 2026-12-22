@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"time"
 
 	"vetter-sync/agent/internal/dbf"
 )
@@ -24,6 +25,8 @@ type TableReport struct {
 	Pending    int    `json:"pendientes"`
 	Sent       int    `json:"enviadas"`
 	Confirmed  int    `json:"confirmadas"`
+	Changed    int    `json:"cambiadas"`
+	Rejected   int    `json:"rechazadas"`
 	Duplicates int    `json:"ids_duplicados"`
 	EmptyKey   int    `json:"sin_id"`
 	Missing    int    `json:"desaparecidas"`
@@ -33,6 +36,8 @@ type TableReport struct {
 // Summary es el resultado de una corrida.
 type Summary struct {
 	Tables []TableReport
+	// Outbox son las filas confirmadas al vaciar el outbox al empezar.
+	Outbox RunRows
 	// Errors son fallas: la corrida sale con 1.
 	Errors []string
 	// Warnings van al panel igual que los errores, pero no cambian el código de
@@ -49,12 +54,15 @@ type Runner struct {
 	Client  *Client
 	Logger  *slog.Logger
 	DryRun  bool
+	// Report es el resumen que viaja en el heartbeat. nil en tests viejos.
+	Report *RunReport
 }
 
 // Run hace una corrida completa. Devuelve error solo si hay que cortar
 // (snapshot ilegible, 401); los problemas de una tabla quedan en el Summary y
 // viajan en agent_error con el heartbeat.
 func (r *Runner) Run(ctx context.Context) (Summary, error) {
+	started := time.Now()
 	snap, err := LoadSnapshot(r.Config.Snapshot)
 	if err != nil {
 		return Summary{}, err
@@ -65,7 +73,13 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 	serverDown := false
 
 	if !r.DryRun {
-		serverDown, err = r.flushOutbox(ctx, &snap)
+		var problem string
+
+		serverDown, summary.Outbox, problem, err = r.flushOutbox(ctx, &snap)
+		if problem != "" {
+			summary.Errors = append(summary.Errors, "outbox: "+problem)
+		}
+
 		if err != nil {
 			return summary, r.finish(&snap, err)
 		}
@@ -105,11 +119,54 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 
 	if serverDown {
 		summary.Errors = append(summary.Errors, "servidor o red caídos: pendientes en el outbox")
-	} else if err := r.heartbeat(ctx, append(summary.Errors, summary.Warnings...)); err != nil {
+	}
+
+	r.fillRun(&summary, started)
+
+	if serverDown {
+		return summary, r.finish(&snap, nil)
+	}
+
+	if err := r.heartbeat(ctx, append(summary.Errors, summary.Warnings...)); err != nil {
 		return summary, r.finish(&snap, err)
 	}
 
 	return summary, r.finish(&snap, nil)
+}
+
+func (r *Runner) fillRun(summary *Summary, started time.Time) {
+	if r.Report == nil {
+		return
+	}
+
+	if r.Report.StartedAt == "" {
+		r.Report.StartedAt = started.UTC().Format(time.RFC3339)
+	}
+
+	r.Report.DurationMS = time.Since(started).Milliseconds()
+	r.Report.Outbox = OutboxSize(r.Config.CopyDir)
+	r.Report.Warnings = summary.Warnings
+
+	sent := summary.Outbox.Sent
+	confirmed := summary.Outbox.Confirmed
+	changed := summary.Outbox.Changed
+	rejected := summary.Outbox.Rejected
+
+	for _, table := range summary.Tables {
+		sent += table.Sent
+		confirmed += table.Confirmed
+		changed += table.Changed
+		rejected += table.Rejected
+	}
+
+	r.Report.Rows = RunRows{Sent: sent, Confirmed: confirmed, Changed: changed, Rejected: rejected}
+
+	if len(summary.Errors) > 0 {
+		r.Report.Result = "partial"
+		r.Report.Error = agentError(summary.Errors)
+	} else {
+		r.Report.Result = "ok"
+	}
 }
 
 // runState es lo que se arrastra de una tabla a la siguiente en una corrida.
@@ -134,7 +191,7 @@ func (r *Runner) syncTable(ctx context.Context, table string, snap *Snapshot, st
 		take = 0
 	}
 
-	sent, down, err := r.sendRows(ctx, snap, pending[:take])
+	sent, down, err := r.sendRows(ctx, snap, pending[:take], &report)
 	report.Sent, report.Confirmed = take, sent
 	state.serverDown = state.serverDown || down
 
@@ -352,17 +409,58 @@ func formatID(value any) string {
 	}
 }
 
+type batchOutcome struct {
+	confirmed int
+	changed   int
+	rejected  int
+	problem   string
+}
+
+func joinProblems(problems ...string) string {
+	kept := make([]string, 0, len(problems))
+
+	for _, problem := range problems {
+		if problem != "" {
+			kept = append(kept, problem)
+		}
+	}
+
+	return strings.Join(kept, "; ")
+}
+
+func addTableProblem(report *TableReport, problem string) {
+	if problem == "" {
+		return
+	}
+
+	if report.Error == "" {
+		report.Error = problem
+
+		return
+	}
+
+	report.Error += "; " + problem
+}
+
 // sendRows manda en lotes de 200 y confirma en el snapshot solo lo que el
 // Worker respondió con 200. Devuelve cuántas filas quedaron confirmadas y si
 // el servidor quedó caído (lo pendiente va al outbox).
-func (r *Runner) sendRows(ctx context.Context, snap *Snapshot, rows []Row) (int, bool, error) {
+func (r *Runner) sendRows(
+	ctx context.Context,
+	snap *Snapshot,
+	rows []Row,
+	report *TableReport,
+) (int, bool, error) {
 	confirmed := 0
 
 	for start := 0; start < len(rows); start += MaxBatchRows {
 		batch := rows[start:min(start+MaxBatchRows, len(rows))]
 
-		ok, err := r.sendSplitting(ctx, snap, batch)
-		confirmed += ok
+		outcome, err := r.sendSplitting(ctx, snap, batch)
+		confirmed += outcome.confirmed
+		report.Changed += outcome.changed
+		report.Rejected += outcome.rejected
+		addTableProblem(report, outcome.problem)
 
 		switch {
 		case err == nil:
@@ -371,6 +469,8 @@ func (r *Runner) sendRows(ctx context.Context, snap *Snapshot, rows []Row) (int,
 			return confirmed, false, err
 		case errors.Is(err, ErrServer):
 			r.Logger.Error("servidor o red caídos tras reintentos", "err", err)
+
+			addRejectedProblem(report)
 
 			if err := r.toOutbox(rows[start:]); err != nil {
 				return confirmed, true, err
@@ -382,14 +482,37 @@ func (r *Runner) sendRows(ctx context.Context, snap *Snapshot, rows []Row) (int,
 		}
 	}
 
+	addRejectedProblem(report)
+
 	return confirmed, false, nil
+}
+
+func rejectedProblem(count int) string {
+	if count <= 0 {
+		return ""
+	}
+
+	label := "filas rechazadas"
+	if count == 1 {
+		label = "fila rechazada"
+	}
+
+	return fmt.Sprintf("%d %s por el servidor", count, label)
+}
+
+func addRejectedProblem(report *TableReport) {
+	addTableProblem(report, rejectedProblem(report.Rejected))
 }
 
 // sendSplitting manda un lote y, si es demasiado grande (413), lo parte a la
 // mitad. Un 400 se loguea y se sigue: es un bug del agente.
-func (r *Runner) sendSplitting(ctx context.Context, snap *Snapshot, batch []Row) (int, error) {
+func (r *Runner) sendSplitting(
+	ctx context.Context,
+	snap *Snapshot,
+	batch []Row,
+) (batchOutcome, error) {
 	if len(batch) == 0 {
-		return 0, nil
+		return batchOutcome{}, nil
 	}
 
 	resp, err := r.Client.Send(ctx, Batch{Rows: batch})
@@ -404,10 +527,14 @@ func (r *Runner) sendSplitting(ctx context.Context, snap *Snapshot, batch []Row)
 			"changed", resp.Changed, "unchanged", resp.Unchanged, "rejected", resp.Rejected)
 
 		if err := snap.Save(r.Config.Snapshot); err != nil {
-			return len(batch), err
+			return batchOutcome{}, err
 		}
 
-		return len(batch), nil
+		return batchOutcome{
+			confirmed: len(batch),
+			changed:   resp.Changed,
+			rejected:  resp.Rejected,
+		}, nil
 	case errors.Is(err, ErrTooLarge) && len(batch) > 1:
 		half := len(batch) / 2
 		r.Logger.Warn("413: se parte el lote", "tabla", batch[0].Tabla, "filas", len(batch))
@@ -418,21 +545,29 @@ func (r *Runner) sendSplitting(ctx context.Context, snap *Snapshot, batch []Row)
 		}
 
 		second, err := r.sendSplitting(ctx, snap, batch[half:])
+		if err != nil {
+			return first, err
+		}
 
-		return first + second, err
+		return batchOutcome{
+			confirmed: first.confirmed + second.confirmed,
+			changed:   first.changed + second.changed,
+			rejected:  first.rejected + second.rejected,
+			problem:   joinProblems(first.problem, second.problem),
+		}, nil
 	case errors.Is(err, ErrTooLarge):
 		r.Logger.Error("413 con una sola fila: no entra", "tabla", batch[0].Tabla, "vetter_id", batch[0].VetterID)
-		return 0, nil
+		return batchOutcome{problem: "413: fila demasiado grande"}, nil
 	case errors.Is(err, ErrBadRequest):
 		r.Logger.Error("400: lote mal armado, se sigue", "tabla", batch[0].Tabla, "filas", len(batch))
-		return 0, nil
+		return batchOutcome{problem: "400: lote mal armado"}, nil
 	default:
-		return 0, err
+		return batchOutcome{}, err
 	}
 }
 
 func (r *Runner) heartbeat(ctx context.Context, problems []string) error {
-	batch := Batch{AgentError: agentError(problems)}
+	batch := Batch{AgentError: agentError(problems), Run: r.Report}
 
 	resp, err := r.Client.Send(ctx, batch)
 	if err != nil {
@@ -443,6 +578,10 @@ func (r *Runner) heartbeat(ctx context.Context, problems []string) error {
 		}
 
 		return nil
+	}
+
+	if r.Report != nil {
+		r.Report.Delivered = resp.RunRecorded
 	}
 
 	r.Logger.Info("heartbeat", "received", resp.Received, "agent_error", batch.AgentError != "")
@@ -465,16 +604,31 @@ func agentError(problems []string) string {
 // ReportFailure manda {"rows":[],"agent_error":...} cuando la corrida no pudo
 // ni empezar (share caído, contrato distinto). Es el mejor esfuerzo: si
 // tampoco hay red, queda en el log.
-func ReportFailure(ctx context.Context, client *Client, logger *slog.Logger, problem string) {
+func ReportFailure(
+	ctx context.Context,
+	client *Client,
+	logger *slog.Logger,
+	problem string,
+	run *RunReport,
+) bool {
 	if client == nil || client.Secret == "" {
-		return
+		return false
 	}
 
 	// Sin reintentos: si la corrida ya falló, no se queda esperando.
 	once := *client
 	once.Backoff = nil
 
-	if _, err := once.Send(ctx, Batch{AgentError: agentError([]string{problem})}); err != nil {
+	resp, err := once.Send(ctx, Batch{AgentError: agentError([]string{problem}), Run: run})
+	if err != nil {
 		logger.Error("no se pudo reportar agent_error", "err", err)
+
+		return false
 	}
+
+	if run != nil {
+		run.Delivered = resp.RunRecorded
+	}
+
+	return resp.RunRecorded
 }

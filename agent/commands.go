@@ -245,12 +245,29 @@ func dryRunCommand(ctx context.Context, cfg syncer.Config, logger *slog.Logger) 
 // algo falla, lo loguea, intenta mandar agent_error y sale con 1.
 func realSync(ctx context.Context, cfg syncer.Config, logger *slog.Logger) int {
 	dir := filepath.Dir(cfg.Snapshot)
+	started := time.Now()
+
+	beginRun(dir, started)
 
 	installed := selfUpdate(ctx, dir, logger)
 
+	run := &syncer.RunReport{
+		StartedAt: started.UTC().Format(time.RFC3339),
+		Result:    "failed",
+		Stage:     "secret",
+		Revision:  buildRevision(),
+		Outbox:    syncer.OutboxSize(cfg.CopyDir),
+		Update:    currentUpdateState(dir),
+		Gap:       readGap(dir),
+	}
+
 	token, path, err := secret.Load(secret.Candidates())
 	if err != nil {
+		run.Error = "secreto ilegible"
+		run.DurationMS = time.Since(started).Milliseconds()
+		settleGap(dir, run, started)
 		logger.Error("secreto ilegible", "err", err)
+
 		return exitError
 	}
 
@@ -260,7 +277,11 @@ func realSync(ctx context.Context, cfg syncer.Config, logger *slog.Logger) int {
 
 	if _, err := os.Stat(cfg.ZPath); err != nil {
 		logger.Error("share inalcanzable", "err", err)
-		syncer.ReportFailure(ctx, client, logger, "share inalcanzable")
+		run.Stage = "share"
+		run.Error = "share inalcanzable"
+		run.DurationMS = time.Since(started).Milliseconds()
+		syncer.ReportFailure(ctx, client, logger, run.Error, run)
+		settleGap(dir, run, started)
 
 		return exitError
 	}
@@ -268,24 +289,63 @@ func realSync(ctx context.Context, cfg syncer.Config, logger *slog.Logger) int {
 	contract, err := client.Ping(ctx)
 	if err != nil {
 		logger.Error("endpoint inalcanzable", "err", err)
+		run.Stage = "endpoint"
+		run.Error = "endpoint inalcanzable"
+		run.DurationMS = time.Since(started).Milliseconds()
+		settleGap(dir, run, started)
+
 		return exitError
 	}
 
 	if contract != syncer.Contract {
+		problem := fmt.Sprintf("contrato %d en el servidor, el agente entiende %d",
+			contract, syncer.Contract)
 		logger.Error("contrato distinto: no se manda", "servidor", contract, "agente", syncer.Contract)
-		syncer.ReportFailure(ctx, client, logger,
-			fmt.Sprintf("contrato %d en el servidor, el agente entiende %d", contract, syncer.Contract))
+		run.Stage = "contract"
+		run.Error = problem
+		run.DurationMS = time.Since(started).Milliseconds()
+		syncer.ReportFailure(ctx, client, logger, problem, run)
+		settleGap(dir, run, started)
 
 		return exitError
 	}
 
-	runner := syncer.Runner{Config: cfg, Version: version, Client: client, Logger: logger}
+	run.Stage = "sync"
+
+	runner := syncer.Runner{
+		Config:  cfg,
+		Version: version,
+		Client:  client,
+		Logger:  logger,
+		Report:  run,
+	}
 
 	summary, err := runner.Run(ctx)
 	if err != nil {
 		logger.Error("corrida cortada", "err", err)
+		run.Result = "failed"
+		run.DurationMS = time.Since(started).Milliseconds()
+
+		switch {
+		case errors.Is(err, syncer.ErrUnauthorized):
+			run.Stage = "unauthorized"
+			run.Error = "401: secreto inválido o revocado"
+		case errors.Is(err, syncer.ErrSnapshot):
+			run.Stage = "snapshot"
+			run.Error = "snapshot ilegible"
+			syncer.ReportFailure(ctx, client, logger, run.Error, run)
+		default:
+			run.Stage = "sync"
+			run.Error = "corrida cortada"
+			syncer.ReportFailure(ctx, client, logger, run.Error, run)
+		}
+
+		settleGap(dir, run, started)
+
 		return exitError
 	}
+
+	settleGap(dir, run, started)
 
 	for _, table := range summary.Tables {
 		logger.Info("resumen", "tabla", table.Table, "filas", table.Rows, "pendientes", table.Pending,

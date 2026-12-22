@@ -41,19 +41,27 @@ func (r *Runner) toOutbox(rows []Row) error {
 }
 
 // flushOutbox manda lo pendiente de corridas anteriores, en orden. Devuelve
-// true si el servidor sigue caído (lo que queda se deja para la próxima).
-func (r *Runner) flushOutbox(ctx context.Context, snap *Snapshot) (bool, error) {
+// true si el servidor sigue caído (lo que queda se deja para la próxima) y los
+// conteos/problemas de lo que sí se confirmó.
+func (r *Runner) flushOutbox(
+	ctx context.Context,
+	snap *Snapshot,
+) (bool, RunRows, string, error) {
 	paths, err := filepath.Glob(filepath.Join(r.outboxDir(), "*.json"))
 	if err != nil {
-		return false, fmt.Errorf("outbox: %w", err)
+		return false, RunRows{}, "", fmt.Errorf("outbox: %w", err)
 	}
 
 	sort.Strings(paths)
 
+	var rows RunRows
+
+	var problems []string
+
 	for _, path := range paths {
 		data, err := os.ReadFile(path)
 		if err != nil {
-			return false, fmt.Errorf("outbox %s: %w", path, err)
+			return false, rows, joinProblems(problems...), fmt.Errorf("outbox %s: %w", path, err)
 		}
 
 		var batch Batch
@@ -65,18 +73,26 @@ func (r *Runner) flushOutbox(ctx context.Context, snap *Snapshot) (bool, error) 
 			continue
 		}
 
-		_, err = r.sendSplitting(ctx, snap, batch.Rows)
+		outcome, err := r.sendSplitting(ctx, snap, batch.Rows)
+		rows.Sent += outcome.confirmed
+		rows.Confirmed += outcome.confirmed
+		rows.Changed += outcome.changed
+		rows.Rejected += outcome.rejected
+
+		if problem := joinProblems(outcome.problem, rejectedProblem(outcome.rejected)); problem != "" {
+			problems = append(problems, problem)
+		}
 
 		switch {
 		case err == nil:
 		case errors.Is(err, ErrServer):
-			return true, nil
+			return true, rows, joinProblems(problems...), nil
 		default:
-			return false, err
+			return false, rows, joinProblems(problems...), err
 		}
 
 		if err := os.Remove(path); err != nil {
-			return false, fmt.Errorf("outbox %s: %w", path, err)
+			return false, rows, joinProblems(problems...), fmt.Errorf("outbox %s: %w", path, err)
 		}
 	}
 
@@ -84,7 +100,7 @@ func (r *Runner) flushOutbox(ctx context.Context, snap *Snapshot) (bool, error) 
 		r.Logger.Info("outbox vaciado", "archivos", len(paths))
 	}
 
-	return false, nil
+	return false, rows, joinProblems(problems...), nil
 }
 
 // OutboxSize cuenta los lotes pendientes en disco.
