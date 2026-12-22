@@ -255,6 +255,24 @@ func Rotate(path string) error {
 	return nil
 }
 
+// HasPrevious dice si hay una versión anterior guardada para un rollback.
+func HasPrevious(path string) bool {
+	info, err := os.Stat(path + ".old")
+
+	return err == nil && !info.IsDir()
+}
+
+// Commit confirma la versión nueva: borra el respaldo y el binario descartado.
+func Commit(path string) error {
+	for _, suffix := range []string{".old", ".bad"} {
+		if err := os.Remove(path + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("borrar %s: %w", path+suffix, err)
+		}
+	}
+
+	return nil
+}
+
 // Restore vuelve el `.old` si existe y borra el contador de intentos.
 func Restore(path string) error {
 	previous := path + ".old"

@@ -178,10 +178,14 @@ nadie la toque ni abra Claude Code.
   `.old` y el `.new` ocupa su nombre. Windows permite renombrar un `.exe` en
   ejecución; el proceso actual termina con el código que ya tiene cargado y la
   corrida siguiente arranca con la versión nueva.
-- Rollback: cada corrida suma uno en `update.attempts`; una corrida que termina
-  bien lo pone en cero. Con 3 y un `.old` presente, se restaura el anterior y se
-  loguea. Cubre el caso de una versión que arranca pero no sincroniza; no cubre
-  un binario que no llega a ejecutarse, que la verificación de sha256 hace
+- Rollback: solo mientras haya un `.old` pendiente de confirmar, cada corrida
+  suma uno en `update.attempts`. La corrida que instala no confirma la versión
+  nueva (todavía corre la vieja): la confirma la primera corrida siguiente que
+  termina sin errores, que borra el `.old` y pone el contador en cero. Un fallo
+  posterior por red o share ya no revierte una versión que demostró funcionar.
+  Con 3 intentos fallidos y un `.old` todavía presente, se restaura el anterior
+  y se loguea. Cubre el caso de una versión que arranca pero no sincroniza; no
+  cubre un binario que no llega a ejecutarse, que la verificación de sha256 hace
   improbable.
 - Contrato: si `min_contract` del release es mayor que el del agente, no se
   instala y se loguea; el release se puede publicar igual.

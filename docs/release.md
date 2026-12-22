@@ -41,4 +41,6 @@ ni el panel.
 
 No se baja un release: el agente solo avanza. Si una versión sale mal, se
 publica otra con un número mayor y el código anterior. Además, el agente
-restaura `.old` solo si la nueva falla 3 corridas seguidas.
+restaura `.old` solo si la nueva falla 3 corridas seguidas antes de completar
+una corrida exitosa; esa primera corrida exitosa confirma la versión y borra el
+respaldo.
