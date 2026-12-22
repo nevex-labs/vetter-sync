@@ -246,9 +246,7 @@ func dryRunCommand(ctx context.Context, cfg syncer.Config, logger *slog.Logger) 
 func realSync(ctx context.Context, cfg syncer.Config, logger *slog.Logger) int {
 	dir := filepath.Dir(cfg.Snapshot)
 
-	// Cada corrida cuenta para el rollback; se borra cuando termina bien.
-	countAttempt(dir)
-	selfUpdate(ctx, dir, logger)
+	installed := selfUpdate(ctx, dir, logger)
 
 	token, path, err := secret.Load(secret.Candidates())
 	if err != nil {
@@ -299,7 +297,11 @@ func realSync(ctx context.Context, cfg syncer.Config, logger *slog.Logger) int {
 	}
 
 	// Llegar acá con la corrida hecha confirma que la versión instalada corre.
-	writeCounter(filepath.Join(dir, "update.attempts"), 0)
+	if exe, err := os.Executable(); err != nil {
+		logger.Warn("update: no se pudo ubicar el ejecutable", "err", err)
+	} else {
+		finishUpdate(exe, dir, installed, summary.Errors, logger)
+	}
 
 	if len(summary.Errors) > 0 {
 		return exitError

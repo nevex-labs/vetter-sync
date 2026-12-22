@@ -154,6 +154,46 @@ func TestRotateYRestore(t *testing.T) {
 	assertContent(t, exe, "viejo")
 }
 
+func TestHasPreviousYCommit(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "vetter-agent.exe")
+	writeTestFile(t, exe, "nuevo")
+
+	if HasPrevious(exe) {
+		t.Error("sin .old no debería haber versión anterior")
+	}
+
+	writeTestFile(t, exe+".old", "viejo")
+
+	if !HasPrevious(exe) {
+		t.Error("con .old debería haber versión anterior")
+	}
+
+	if err := Commit(exe); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	if HasPrevious(exe) {
+		t.Error("después de Commit el .old tiene que desaparecer")
+	}
+
+	assertContent(t, exe, "nuevo")
+
+	if err := Commit(exe); err != nil {
+		t.Errorf("Commit sin respaldo debería ser idempotente: %v", err)
+	}
+}
+
+func writeTestFile(t *testing.T, path, content string) {
+	t.Helper()
+
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func assertContent(t *testing.T, path, want string) {
 	t.Helper()
 
