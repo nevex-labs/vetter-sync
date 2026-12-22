@@ -17,6 +17,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"sort"
 	"strings"
 
@@ -36,6 +37,27 @@ const (
 	exitUsage = 2
 )
 
+func buildRevision() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "dev"
+	}
+
+	for _, setting := range info.Settings {
+		if setting.Key != "vcs.revision" || setting.Value == "" {
+			continue
+		}
+
+		if len(setting.Value) > 7 {
+			return setting.Value[:7]
+		}
+
+		return setting.Value
+	}
+
+	return "dev"
+}
+
 func main() {
 	if len(os.Args) < 2 {
 		usage()
@@ -46,7 +68,7 @@ func main() {
 	case "inspect":
 		inspect(os.Args[2:])
 	case "version":
-		fmt.Printf("vetter-agent %s\n", version)
+		fmt.Printf("vetter-agent %s (%s)\n", version, buildRevision())
 	case "pair":
 		os.Exit(pair(os.Args[2:]))
 	case "setup":

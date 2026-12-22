@@ -3,7 +3,7 @@
 > Generado por `veterinaria-gachen/scripts/vetter-contract.mjs`. **No editar a
 > mano**: se pisa. Regenerar en `veterinaria-gachen` con `pnpm vetter:contract`.
 >
-> Origen: `veterinaria-gachen@99d8c93248cb` (2026-11-19).
+> Origen: `veterinaria-gachen@df5e60ea5b5c` (2026-12-22).
 > Versión del contrato: **3**.
 
 Este documento es lo que el agente de la PC necesita. El mapeo de las filas
@@ -53,6 +53,10 @@ GET  /api/sync/vetter
 - `hash`: ver [Hash](#hash). Entre 1 y 128 caracteres.
 - `agent_error` (opcional): lo que falló en la PC antes de armar el lote
   (DBF bloqueado, sin red). Se guarda truncado y se ve en el panel.
+- `agent_version` (opcional): versión del binario, por ejemplo `"0.3.8"`.
+- `run` (opcional): resumen de la corrida. Va solo en el POST final
+  (heartbeat). Si viene mal armado, el Worker lo ignora y procesa el lote
+  igual. Ver [Corrida](#corrida).
 
 ### Lista blanca
 
@@ -75,11 +79,12 @@ no tira el lote entero.
   "duplicated": 0,
   "applied": 0,
   "ambiguous": 0,
-  "rejected": 0
+  "rejected": 0,
+  "run_recorded": false
 }
 ```
 
-Claves: `received`, `unchanged`, `changed`, `duplicated`, `applied`, `ambiguous`, `rejected`.
+Claves: `received`, `unchanged`, `changed`, `duplicated`, `applied`, `ambiguous`, `rejected`, `run_recorded`.
 
 - `received`: filas del body.
 - `unchanged`: filas válidas que no cambiaron de hash ni de `deleted`.
@@ -89,6 +94,8 @@ Claves: `received`, `unchanged`, `changed`, `duplicated`, `applied`, `ambiguous`
 - `ambiguous`: filas que no se pudieron enlazar sin adivinar. **En el paso 1
   siempre 0.**
 - `rejected`: filas inválidas o de tabla fuera de la lista blanca.
+- `run_recorded` (opcional): `true` si el Worker guardó el `run` de esta
+  corrida; si falta o es `false`, el agente no limpia el `gap`.
 
 Cierra siempre: `received = unchanged + changed + duplicated + rejected`.
 
@@ -96,11 +103,55 @@ Si el mismo lote se manda dos veces, la segunda devuelve todo en `unchanged` y
 no escribe nada. **No se puede usar `applied` para saber si el lote llegó**:
 para eso está `received`.
 
+## Corrida
+
+El POST final de cada corrida (el heartbeat vacío) puede llevar `run`:
+
+```json
+{
+  "rows": [],
+  "agent_version": "0.3.8",
+  "run": {
+    "started_at": "2026-12-22T15:00:03Z",
+    "duration_ms": 8120,
+    "result": "ok",
+    "stage": "sync",
+    "revision": "9c8f988",
+    "rows": { "sent": 12, "confirmed": 12 },
+    "outbox": 0,
+    "warnings": [],
+    "update": {
+      "checked_at": "2026-12-22T14:55:00Z",
+      "outcome": "up_to_date",
+      "target": "0.3.8",
+      "attempts": 0,
+      "pending": false
+    },
+    "gap": { "runs": 0, "from": "2026-12-22T12:00:00Z", "to": "2026-12-22T15:00:00Z", "stage": "endpoint" }
+  }
+}
+```
+
+- `result`: `ok`, `partial` o `failed`.
+- `stage`: etapa donde falló o terminó (`share`, `contract`, `snapshot`,
+  `sync`, `secret`, `unauthorized`, `endpoint`, `interrupted`).
+- `revision`: commit corto del binario (`vcs.revision`), independiente del
+  número de versión.
+- `update`: último chequeo del auto-update: `checked_at`, `outcome`, `target`,
+  `attempts` y `pending`.
+- `gap`: corridas que no pudieron avisar al Worker desde el último contacto.
+- `error`: motivo cerrado y sin rutas; los detalles quedan en el log local de
+  la PC.
+- El Worker guarda la última historia en `vetter_runs` (retención 30 días). Un
+  `started_at` repetido no duplica la fila.
+
 ## Heartbeat
 
-Toda request autenticada actualiza la instalación: último contacto, últimos
-conteos y último error. Un lote vacío también cuenta: es cómo la PC dice
-"estoy vivo" cuando no hay cambios. Un 401 no escribe nada.
+Toda request autenticada actualiza la instalación: último contacto, versión y
+último error. Un lote vacío también cuenta: es cómo la PC dice "estoy vivo"
+cuando no hay cambios; es el único que limpia `last_error` y el único que
+puede traer `run`. Un lote con filas no pisa el error anterior ni los conteos
+del último lote con datos. Un 401 no escribe nada y queda en el log del Worker.
 
 ## Códigos
 

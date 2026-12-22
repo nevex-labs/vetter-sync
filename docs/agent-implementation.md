@@ -197,6 +197,23 @@ nadie la toque ni abra Claude Code.
 - El heartbeat manda `agent_version`; el panel muestra qué versión corre cada
   PC. Ese campo va en el contrato (paso siguiente en gachen).
 
+## Observabilidad
+
+El heartbeat final de cada corrida lleva `run` (aditivo al contrato 3):
+
+- `result` (`ok`, `partial`, `failed`), `stage`, `duration_ms`, `revision`
+  (commit corto de `vcs.revision`) y `outbox`.
+- `rows`: `sent` y `confirmed` de la corrida.
+- `warnings` y `error` con textos cerrados, sin rutas ni PII.
+- `update`: último chequeo del auto-update (`checked_at`, `outcome`, `target`,
+  `attempts`, `pending`), persistido en `update.status`.
+- `gap`: si el Worker no pudo confirmar corridas anteriores, se acumulan en
+  `run.gap` (`runs`, `from`, `to`, `stage`) y se mandan en la próxima corrida
+  que llegue. El archivo se limpia solo cuando el Worker confirma el heartbeat.
+
+El Worker guarda hasta 30 días de corridas en `vetter_runs` y el panel muestra
+la versión, la revisión, el update y las últimas corridas/errores de la PC.
+
 ## Tests
 
 - DBF sintéticos (no de la clínica): header, codepage, borrados, fechas.

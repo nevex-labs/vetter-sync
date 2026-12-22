@@ -49,7 +49,7 @@ func setupCommand(args []string) int {
 }
 
 func setupStatus(configPath string, cfgErr error) string {
-	lines := []string{"Agente " + version}
+	lines := []string{"Agente " + version + " (" + buildRevision() + ")"}
 
 	if cfgErr != nil {
 		lines = append(lines, "config: "+configPath, "  problema: "+cfgErr.Error())
